@@ -1,4 +1,3 @@
-
 import json
 import logging
 import os
@@ -164,6 +163,33 @@ def first_non_empty(*values):
     return ""
 
 
+def normalize_bool(value):
+    value = unwrap_value(value)
+
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, (int, float)):
+        return value != 0
+
+    if value is None:
+        return False
+
+    return str(value).strip().lower() in (
+        "true", "1", "yes", "y", "on"
+    )
+
+
+def status_indicates_retirement(value):
+    value = unwrap_value(value)
+
+    if value is None or isinstance(value, (dict, list, tuple)):
+        return False
+
+    status_code = str(value).strip().upper()
+    return status_code in ("A", "B", "D")
+
+
 def parse_time_seconds(value):
     value = unwrap_value(value)
 
@@ -197,6 +223,37 @@ def parse_time_seconds(value):
         return max(0.0, hours * 3600 + minutes * 60 + seconds)
 
     return None
+
+
+def calculate_gaps_to_fastest(drivers):
+    """Calcule les écarts aux meilleurs tours pour les essais et qualifs."""
+    timed_drivers = []
+
+    for driver in drivers:
+        best_time = driver.get("best_time", "")
+        seconds = parse_time_seconds(best_time)
+
+        if seconds is not None:
+            timed_drivers.append((seconds, driver))
+
+    if not timed_drivers:
+        for driver in drivers:
+            driver["gap_to_fastest"] = ""
+        return
+
+    fastest_seconds = min(seconds for seconds, _ in timed_drivers)
+
+    for driver in drivers:
+        driver_seconds = parse_time_seconds(
+            driver.get("best_time", "")
+        )
+
+        if driver_seconds is None:
+            driver["gap_to_fastest"] = ""
+            continue
+
+        difference = max(0.0, driver_seconds - fastest_seconds)
+        driver["gap_to_fastest"] = f"{difference:.3f}"
 
 
 def format_time_seconds(total_seconds):
@@ -392,36 +449,46 @@ def update_timing_data(data):
             driver.get("Stats", info.get("Stats", {}))
         )
 
-        gap_to_fastest = first_non_empty(
-            driver.get("TimeDiffToFastest"),
+        # Le flux F1 peut fournir l'écart global et l'intervalle
+        # sous forme de chaînes ou d'objets contenant {"Value": ...}.
+        # On conserve les deux valeurs séparément.
+        gap_to_leader = first_non_empty(
             driver.get("GapToLeader"),
-            driver.get("gap_to_fastest"),
+            driver.get("gap_to_leader"),
+            driver.get("TimeDiffToFastest"),
             stats_entry.get("TimeDiffToFastest"),
+            driver.get("gap_to_fastest"),
         )
 
         interval_to_ahead = first_non_empty(
+            driver.get("IntervalToPositionAhead"),
             driver.get("TimeDiffToPositionAhead"),
             driver.get("TimeDifftoPositionAhead"),
-            driver.get("IntervalToPositionAhead"),
             driver.get("Interval"),
             driver.get("interval"),
             stats_entry.get("TimeDifftoPositionAhead"),
             stats_entry.get("TimeDiffToPositionAhead"),
         )
 
-        driver["gap_to_fastest"] = gap_to_fastest
+        driver["gap_to_fastest"] = gap_to_leader
         driver["interval"] = interval_to_ahead
-        driver["gap"] = gap_to_fastest
+        driver["gap"] = gap_to_leader
+
+        # Retired est le signal officiel d'abandon du flux TimingData.
+        # A/B/D sont pris en compte en solution de secours.
+        raw_status = driver.get("Status", driver.get("status", ""))
+        driver["status"] = unwrap_value(raw_status)
+        driver["retired"] = (
+            normalize_bool(driver.get("Retired", driver.get("retired", False)))
+            or status_indicates_retirement(raw_status)
+        )
 
         driver["lap"] = unwrap_value(
             driver.get("NumberOfLaps", driver.get("lap", ""))
         )
 
         in_pit = driver.get("InPit", driver.get("pit", False))
-
-        driver["pit"] = str(unwrap_value(in_pit)).lower() in (
-            "true", "1", "yes"
-        )
+        driver["pit"] = normalize_bool(in_pit)
 
 
 def parse_gap_seconds(value):
@@ -562,7 +629,7 @@ def update_session_info(data):
             "TimeDiffToPositionAhead", "TimeDifftoPositionAhead",
             "IntervalToPositionAhead", "Interval", "interval", "gap",
             "NumberOfLaps", "lap", "InPit", "pit", "KnockedOut",
-            "status", "tyre", "Stints",
+            "Retired", "retired", "Status", "status", "tyre", "Stints",
         )
 
         for driver in state["drivers"].values():
@@ -577,6 +644,7 @@ def update_session_info(data):
                 "pit": False,
                 "tyre": "",
                 "status": "",
+                "retired": False,
                 "KnockedOut": False,
             })
 
@@ -1058,6 +1126,7 @@ def snapshot():
                     "lap": driver.get("lap", ""),
                     "pit": driver.get("pit", False),
                     "status": driver.get("status", ""),
+                    "retired": bool(driver.get("retired", False)),
                     "knocked_out": bool(driver.get("KnockedOut", False)),
                 })
 
@@ -1065,13 +1134,11 @@ def snapshot():
 
             mode = session_display_mode(session.get("name", ""))
 
-            if mode == "qualifying":
-                fill_missing_qualifying_intervals(drivers)
+            if mode in ("qualifying", "practice"):
+                # En essais et qualifications, l'écart affiché est calculé
+                # depuis les meilleurs tours personnels de la séance.
+                calculate_gaps_to_fastest(drivers)
 
-                for driver in drivers:
-                    driver["gap"] = driver["interval"]
-
-            elif mode == "practice":
                 for driver in drivers:
                     driver["gap"] = driver["gap_to_fastest"]
 
@@ -1121,6 +1188,7 @@ def snapshot():
         "lap": "",
         "pit": False,
         "status": "",
+        "retired": False,
         "knocked_out": False,
         "eliminated": False,
     } for item in DEFAULT_DRIVERS]
@@ -1316,6 +1384,9 @@ def debug():
                 ),
                 "gap_to_fastest": driver.get("gap_to_fastest", ""),
                 "interval": driver.get("interval", ""),
+                "retired": bool(driver.get("retired", False)),
+                "raw_retired": driver.get("Retired", ""),
+                "raw_status": driver.get("Status", ""),
                 "stats_time_diff_fastest": clean_gap(
                     stats_entry.get("TimeDiffToFastest", "")
                 ),

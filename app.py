@@ -1,3 +1,4 @@
+```python
 import json
 import logging
 import os
@@ -181,13 +182,47 @@ def normalize_bool(value):
 
 
 def status_indicates_retirement(value):
+    """
+    Reconnaît les codes et libellés de statut qui indiquent un abandon.
+
+    Le flux peut transmettre un code court (A/B/D) ou un libellé
+    textuel comme STOP, STOPPED ou RETIRED.
+    """
     value = unwrap_value(value)
 
     if value is None or isinstance(value, (dict, list, tuple)):
         return False
 
-    status_code = str(value).strip().upper()
-    return status_code in ("A", "B", "D")
+    status = str(value).strip().upper()
+
+    if not status:
+        return False
+
+    # Codes déjà pris en charge dans la version précédente.
+    if status in ("A", "B", "D"):
+        return True
+
+    # Libellés explicites d'arrêt ou d'abandon.
+    retirement_labels = {
+        "STOP",
+        "STOPPED",
+        "RETIRED",
+        "RETIRE",
+        "ABANDON",
+        "ABANDONED",
+        "DNF",
+        "DID NOT FINISH",
+    }
+
+    if status in retirement_labels:
+        return True
+
+    # Certains flux peuvent ajouter une précision après le statut.
+    normalized = re.sub(r"[^A-Z]+", " ", status).strip()
+    return any(
+        token in normalized.split()
+        for token in ("STOP", "STOPPED", "RETIRED", "ABANDON", "DNF")
+    )
 
 
 def parse_time_seconds(value):
@@ -474,18 +509,44 @@ def update_timing_data(data):
         driver["interval"] = interval_to_ahead
         driver["gap"] = gap_to_leader
 
-        # Retired est le signal officiel d'abandon du flux TimingData.
-        # A/B/D sont pris en compte en solution de secours.
-        raw_status = driver.get("Status", driver.get("status", ""))
+        # Détection d'un abandon depuis les différents signaux possibles.
+        # Certains flux transmettent Retired=True, d'autres un statut
+        # textuel tel que STOP / STOPPED / RETIRED.
+        raw_status = driver.get(
+            "Status",
+            driver.get(
+                "DriverStatus",
+                driver.get("status", ""),
+            ),
+        )
+
         driver["status"] = unwrap_value(raw_status)
+
+        explicit_retired = normalize_bool(
+            driver.get("Retired", driver.get("retired", False))
+        )
+
         driver["retired"] = (
-            normalize_bool(driver.get("Retired", driver.get("retired", False)))
+            explicit_retired
             or status_indicates_retirement(raw_status)
         )
 
+        # Le front-end détecte l'abandon par disparition du compteur
+        # de tours. On vide donc lap lorsqu'un STOP/abandon est confirmé
+        # en course ou en Sprint. En essais et qualifications, on conserve
+        # le compteur afin de ne pas déclencher cette détection.
         driver["lap"] = unwrap_value(
             driver.get("NumberOfLaps", driver.get("lap", ""))
         )
+
+        session_name = str(
+            state.get("session", {}).get("name", "")
+        ).strip().upper()
+
+        is_race_session = session_name in ("RACE", "SPRINT")
+
+        if driver["retired"] and is_race_session:
+            driver["lap"] = ""
 
         in_pit = driver.get("InPit", driver.get("pit", False))
         driver["pit"] = normalize_bool(in_pit)
@@ -1127,6 +1188,7 @@ def snapshot():
                     "pit": driver.get("pit", False),
                     "status": driver.get("status", ""),
                     "retired": bool(driver.get("retired", False)),
+                    "abandoned": bool(driver.get("retired", False)),
                     "knocked_out": bool(driver.get("KnockedOut", False)),
                 })
 
@@ -1189,6 +1251,7 @@ def snapshot():
         "pit": False,
         "status": "",
         "retired": False,
+        "abandoned": False,
         "knocked_out": False,
         "eliminated": False,
     } for item in DEFAULT_DRIVERS]
